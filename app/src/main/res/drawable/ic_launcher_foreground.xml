@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Soft Agent UI minimalist soft-geometry layered cards -->
+    <path
+        android:fillColor="#EFEFEF"
+        android:strokeColor="#D6D6D6"
+        android:strokeWidth="2.2"
+        android:pathData="M34,27 L67,27 C73.6,27 79,32.4 79,39 L79,66 C79,72.6 73.6,78 67,78 L34,78 C27.4,78 22,72.6 22,66 L22,39 C22,32.4 27.4,27 34,27 Z" />
+    <path
+        android:fillColor="#141414"
+        android:pathData="M41,35 L73,35 C79.1,35 84,39.9 84,46 L84,71 C84,77.1 79.1,82 73,82 L41,82 C34.9,82 30,77.1 30,71 L30,46 C30,39.9 34.9,35 41,35 Z" />
+    <!-- Crisp rounded geometric 'F' mark with soft accent dot -->
+    <path
+        android:strokeColor="#FAFAFA"
+        android:strokeWidth="4.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M47,69 L47,48 L65,48 M47,58.5 L60,58.5" />
+    <path
+        android:fillColor="#4389DF"
+        android:pathData="M67.5,67 A3.5,3.5 0 1,0 67.5,67.01 Z" />
+</vector>

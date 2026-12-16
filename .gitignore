@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+app/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local config & IDE
+local.properties
+.idea/
+*.iml
+.cxx/
+captures/
+.externalNativeBuild/
+
+# Keystores & secrets
+*.jks
+*.keystore
+
+# OS
+.DS_Store
+Thumbs.db
