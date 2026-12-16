@@ -38,7 +38,7 @@ private class FixedBytes(private var remaining: Int) : InputStream() {
     }
 }
 
-fun main() {
+internal fun checkBackupCodecContract() {
     val canonical = pack().toString()
     val bom = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())
     val valid = BackupCodec.parse(BackupCodec.read(ByteArrayInputStream(bom + canonical.toByteArray())))
@@ -59,6 +59,9 @@ fun main() {
         .put("x", 1).put("y", 2).put("widthDp", 100).put("zIndex", 0)
     mustFail { BackupCodec.parse(pack().put("placements", JSONArray().put(orphan)).toString()) }
 
+}
+
+internal fun checkPrivateMediaContract() {
     val root = Files.createTempDirectory("fleeep-data-fixture").toFile()
     try {
         val pending = PrivateMediaFiles.allocate(root, "img", "png")
@@ -79,5 +82,10 @@ fun main() {
     } finally {
         root.deleteRecursively()
     }
+}
+
+fun main() {
+    checkBackupCodecContract()
+    checkPrivateMediaContract()
     println("Fleeep data JVM: backup v1, UTF-8/byte bounds, rollback before publish, and private media passed")
 }
