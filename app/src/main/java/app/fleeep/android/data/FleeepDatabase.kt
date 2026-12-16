@@ -11,6 +11,7 @@ import app.fleeep.android.model.IdeaItem
 import app.fleeep.android.model.ItemType
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 class FleeepDatabase(context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
@@ -111,18 +112,7 @@ class FleeepDatabase(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val cv = ContentValues().apply {
-                put("id", item.id)
-                put("type", item.type.name)
-                put("title", item.title)
-                put("content", item.content)
-                put("extra_json", item.extraJson)
-                put("dominant_colors", encodeStringList(item.dominantColors))
-                put("pinned", if (item.pinned) 1 else 0)
-                put("created_at", item.createdAt)
-                put("updated_at", item.updatedAt)
-            }
-            db.insertWithOnConflict("items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            writeItem(db, item)
 
             // Synchronize board memberships without losing existing canvas positions
             val existingBoards = mutableSetOf<String>()
@@ -170,6 +160,45 @@ class FleeepDatabase(context: Context) :
     }
 
     fun upsertBoard(board: Board) {
+        writeTransaction { db -> writeBoard(db, board) }
+    }
+
+    fun createBoardWithItems(board: Board, itemIds: List<String>) {
+        writeTransaction { db ->
+            writeBoard(db, board)
+            itemIds.distinct().forEach { insertBoardItemDefault(db, board.id, it) }
+        }
+    }
+
+    private inline fun <T> writeTransaction(action: (SQLiteDatabase) -> T): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val result = action(db)
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun writeItem(db: SQLiteDatabase, item: IdeaItem) {
+        val cv = ContentValues().apply {
+            put("id", item.id)
+            put("type", item.type.name)
+            put("title", item.title)
+            put("content", item.content)
+            put("extra_json", item.extraJson)
+            put("dominant_colors", encodeStringList(item.dominantColors))
+            put("pinned", if (item.pinned) 1 else 0)
+            put("created_at", item.createdAt)
+            put("updated_at", item.updatedAt)
+        }
+        // REPLACE deletes the old row and fires foreign-key cascades on canvas memberships.
+        if (db.update("items", cv, "id = ?", arrayOf(item.id)) == 0) db.insertOrThrow("items", null, cv)
+    }
+
+    private fun writeBoard(db: SQLiteDatabase, board: Board) {
         val cv = ContentValues().apply {
             put("id", board.id)
             put("name", board.name)
@@ -178,7 +207,7 @@ class FleeepDatabase(context: Context) :
             put("created_at", board.createdAt)
             put("updated_at", board.updatedAt)
         }
-        writableDatabase.insertWithOnConflict("boards", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (db.update("boards", cv, "id = ?", arrayOf(board.id)) == 0) db.insertOrThrow("boards", null, cv)
     }
 
     fun deleteBoard(boardId: String) {
@@ -186,11 +215,13 @@ class FleeepDatabase(context: Context) :
     }
 
     fun addItemToBoard(boardId: String, itemId: String, placement: CanvasPlacement? = null) {
-        val db = writableDatabase
-        if (placement != null) {
-            saveCanvasPlacement(placement)
-        } else {
-            insertBoardItemDefault(db, boardId, itemId)
+        writeTransaction { db ->
+            if (placement != null) {
+                require(placement.boardId == boardId && placement.itemId == itemId)
+                writePlacement(db, placement)
+            } else {
+                insertBoardItemDefault(db, boardId, itemId)
+            }
         }
     }
 
@@ -221,6 +252,12 @@ class FleeepDatabase(context: Context) :
     }
 
     fun saveCanvasPlacement(placement: CanvasPlacement) {
+        writeTransaction { db -> writePlacement(db, placement) }
+    }
+
+    private fun writePlacement(db: SQLiteDatabase, placement: CanvasPlacement) {
+        require(placement.x.isFinite() && placement.y.isFinite() &&
+            placement.widthDp.isFinite() && placement.widthDp > 0f)
         val cv = ContentValues().apply {
             put("board_id", placement.boardId)
             put("item_id", placement.itemId)
@@ -229,10 +266,15 @@ class FleeepDatabase(context: Context) :
             put("width_dp", placement.widthDp)
             put("z_index", placement.zIndex)
         }
-        writableDatabase.insertWithOnConflict("board_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (db.update("board_items", cv, "board_id = ? AND item_id = ?",
+                arrayOf(placement.boardId, placement.itemId)) == 0) {
+            db.insertOrThrow("board_items", null, cv)
+        }
     }
 
     private fun insertBoardItemDefault(db: SQLiteDatabase, boardId: String, itemId: String) {
+        db.rawQuery("SELECT 1 FROM board_items WHERE board_id = ? AND item_id = ?",
+            arrayOf(boardId, itemId)).use { if (it.moveToFirst()) return }
         var count = 0
         db.rawQuery("SELECT COUNT(*) FROM board_items WHERE board_id = ?", arrayOf(boardId)).use { c ->
             if (c.moveToFirst()) count = c.getInt(0)
@@ -247,10 +289,12 @@ class FleeepDatabase(context: Context) :
             put("width_dp", 172f)
             put("z_index", count + 1)
         }
-        db.insertWithOnConflict("board_items", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        db.insertOrThrow("board_items", null, cv)
     }
 
-    fun exportAllAsJson(): String {
+    fun exportAllAsJson(): String = writeTransaction { exportSnapshot() }
+
+    private fun exportSnapshot(): String {
         val root = JSONObject()
         root.put("app", "FleeepAndroid")
         root.put("version", 1)
@@ -300,66 +344,75 @@ class FleeepDatabase(context: Context) :
         return root.toString(2)
     }
 
-    fun importFromJson(jsonStr: String): Int {
-        val root = JSONObject(jsonStr)
-        val db = writableDatabase
+    fun importFromJson(jsonStr: String): Int = mergeBackup(BackupCodec.parse(jsonStr)).importedItems
+
+    internal fun mergeBackup(rows: BackupRows): BackupImportResult = writeTransaction { db ->
         var imported = 0
-        db.beginTransaction()
-        try {
-            val boards = root.optJSONArray("boards") ?: JSONArray()
-            for (i in 0 until boards.length()) {
-                val o = boards.optJSONObject(i) ?: continue
-                upsertBoard(
-                    Board(
-                        id = o.getString("id"),
-                        name = o.optString("name", "未命名看板"),
-                        description = o.optString("description", ""),
-                        viewMode = BoardViewMode.fromName(o.optString("viewMode", "GRID")),
-                        createdAt = o.optLong("createdAt", System.currentTimeMillis()),
-                        updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
-                    )
-                )
+        var conflicts = 0
+        val items = getAllItems().associateByTo(HashMap()) { it.id }
+        val boards = getAllBoards().associateByTo(HashMap()) { it.id }
+        val placements = getAllPlacements().associateByTo(HashMap()) { it.boardId to it.itemId }
+        val incomingByBoard = rows.placements.groupBy { it.boardId }
+        val itemIds = HashMap<String, String>()
+        val boardIds = HashMap<String, String>()
+        for (item in rows.items) {
+            val local = items[item.id]?.copy(boardIds = emptyList())
+            val chosen = if (local == null || local == item) item else {
+                conflicts++
+                chooseConflict("item", item, items, { it.id }, { value, id -> value.copy(id = id) },
+                    { saved, wanted -> saved.copy(boardIds = emptyList()) == wanted })
             }
-            val items = root.optJSONArray("items") ?: JSONArray()
-            for (i in 0 until items.length()) {
-                val o = items.optJSONObject(i) ?: continue
-                val colArr = o.optJSONArray("dominantColors") ?: JSONArray()
-                val cols = buildList {
-                    for (j in 0 until colArr.length()) add(colArr.optString(j))
-                }
-                val cv = ContentValues().apply {
-                    put("id", o.getString("id"))
-                    put("type", o.optString("type", "NOTE"))
-                    put("title", o.optString("title", ""))
-                    put("content", o.optString("content", ""))
-                    put("extra_json", o.optString("extraJson", "{}"))
-                    put("dominant_colors", encodeStringList(cols))
-                    put("pinned", if (o.optBoolean("pinned", false)) 1 else 0)
-                    put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
-                    put("updated_at", o.optLong("updatedAt", System.currentTimeMillis()))
-                }
-                db.insertWithOnConflict("items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (chosen.id !in items) {
+                writeItem(db, chosen)
+                items[chosen.id] = chosen
                 imported++
             }
-            val placements = root.optJSONArray("placements") ?: JSONArray()
-            for (i in 0 until placements.length()) {
-                val o = placements.optJSONObject(i) ?: continue
-                saveCanvasPlacement(
-                    CanvasPlacement(
-                        boardId = o.getString("boardId"),
-                        itemId = o.getString("itemId"),
-                        x = o.optDouble("x", 24.0).toFloat(),
-                        y = o.optDouble("y", 24.0).toFloat(),
-                        widthDp = o.optDouble("widthDp", 175.0).toFloat(),
-                        zIndex = o.optInt("zIndex", 0)
-                    )
-                )
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            itemIds[item.id] = chosen.id
         }
-        return imported
+        for (board in rows.boards) {
+            val incoming = incomingByBoard[board.id].orEmpty()
+                .map { it.copy(itemId = itemIds.getValue(it.itemId)) }.sortedBy { it.itemId }
+            fun matches(local: Board, wanted: Board): Boolean = local == wanted && incoming.none { proposed ->
+                val place = proposed.copy(boardId = wanted.id)
+                placements[place.boardId to place.itemId]?.let { it != place } == true
+            }
+            val local = boards[board.id]
+            val chosen = if (local == null || matches(local, board)) board else {
+                conflicts++
+                chooseConflict("board:$incoming", board, boards, { it.id }, { value, id -> value.copy(id = id) },
+                    ::matches)
+            }
+            if (chosen.id !in boards) {
+                writeBoard(db, chosen)
+                boards[chosen.id] = chosen
+            }
+            boardIds[board.id] = chosen.id
+        }
+        for (placement in rows.placements) {
+            val target = placement.copy(boardId = boardIds.getValue(placement.boardId),
+                itemId = itemIds.getValue(placement.itemId))
+            val key = target.boardId to target.itemId
+            val prior = placements[key]
+            check(prior == null || prior == target)
+            if (prior == null) {
+                writePlacement(db, target)
+                placements[key] = target
+            }
+        }
+        BackupImportResult(imported, 0, conflicts)
+    }
+
+    private fun <T> chooseConflict(
+        domain: String, incoming: T, existing: Map<String, T>, idOf: (T) -> String,
+        withId: (T, String) -> T, matches: (T, T) -> Boolean,
+    ): T {
+        for (attempt in 0..1000) {
+            val id = UUID.nameUUIDFromBytes("fleeep-import/$domain/$attempt/$incoming".toByteArray()).toString()
+            val proposed = withId(incoming, id)
+            val stored = existing[idOf(proposed)]
+            if (stored == null || matches(stored, proposed)) return proposed
+        }
+        error("Unable to preserve duplicate record")
     }
 
     private fun encodeStringList(list: List<String>): String = JSONArray(list).toString()

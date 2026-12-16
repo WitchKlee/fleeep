@@ -1,0 +1,44 @@
+name: Android compile and tests
+
+on:
+  push:
+    branches: [dev/fleeep-notes-polish]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Verify Gradle Wrapper and Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' '497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  gradle/wrapper/gradle-wrapper.jar' | sha256sum -c -
+          sdk="${ANDROID_HOME:?Missing Android SDK}"
+          if [[ ! -s "$sdk/platforms/android-36/android.jar" || ! -x "$sdk/build-tools/36.0.0/apksigner" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;36.0.0'
+          fi
+          test -s "$sdk/platforms/android-36/android.jar"
+          test -x "$sdk/build-tools/36.0.0/apksigner"
+      - name: Run synthetic local-data SQL checks
+        run: python3 -I -B scripts/fleeep-sqlite-integrity.py
+      - name: Compile the test-only preview and run host checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --console=plain :app:assembleDebug :app:testDebugUnitTest :app:lintDebug

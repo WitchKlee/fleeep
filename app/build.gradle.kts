@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "app.fleeep.android"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "app.fleeep.android"
@@ -16,6 +17,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keeps the test build and its data separate from existing installations.
+            applicationIdSuffix = ".preview"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

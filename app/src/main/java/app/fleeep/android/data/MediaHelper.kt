@@ -1,5 +1,6 @@
 package app.fleeep.android.data
 
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -30,22 +31,16 @@ import kotlin.math.min
 
 class MediaHelper(private val context: Context) {
 
-    private val mediaDir: File
-        get() = File(context.filesDir, "media").apply { mkdirs() }
-
     private val exportDir: File
         get() = File(context.cacheDir, "exports").apply { mkdirs() }
 
     fun resolveMediaFile(relativePath: String): File? {
-        if (relativePath.isBlank()) return null
-        val f = File(context.filesDir, relativePath)
-        return if (f.exists()) f else null
+        return PrivateMediaFiles.resolve(context.filesDir, relativePath)
     }
 
     fun newAudioFile(): Pair<String, File> {
-        val name = "voice_${UUID.randomUUID().toString().take(8)}.m4a"
-        val file = File(mediaDir, name)
-        return "media/$name" to file
+        val file = PrivateMediaFiles.allocate(context.filesDir, "voice", "m4a")
+        return "media/${file.name}" to file
     }
 
     /**
@@ -53,13 +48,43 @@ class MediaHelper(private val context: Context) {
      * and returns Pair(relativePath, extractedDominantColors).
      */
     fun importImageFromUri(uri: Uri): Pair<String, List<String>>? {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
+        var staged: File? = null
         return try {
-            val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream)
-            } ?: return null
-            saveBitmapAsMedia(raw, "img")
+            val sample = File.createTempFile("fleeep-photo-", ".part", context.cacheDir)
+            staged = sample
+            val stream = context.contentResolver.openInputStream(uri) ?: return null
+            stream.use { input ->
+                FileOutputStream(sample).use { output ->
+                    val buf = ByteArray(8192)
+                    var copied = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        require(n > 0 && n <= MAX_IMAGE_INPUT - copied)
+                        output.write(buf, 0, n)
+                        copied += n
+                    }
+                }
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(sample.path, bounds)
+            require(bounds.outWidth in 1..32768 && bounds.outHeight in 1..32768)
+            val largest = max(bounds.outWidth, bounds.outHeight)
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = 1
+                while (largest / inSampleSize > 2048) inSampleSize *= 2
+            }
+            val raw = BitmapFactory.decodeFile(sample.path, options) ?: return null
+            try {
+                saveBitmapAsMedia(raw, "img")
+            } finally {
+                raw.recycle()
+            }
         } catch (_: Exception) {
             null
+        } finally {
+            staged?.delete()
         }
     }
 
@@ -76,14 +101,14 @@ class MediaHelper(private val context: Context) {
         } else {
             bitmap
         }
-        val colors = ColorUtils.extractPaletteFromBitmap(target, 5)
-        val name = "${prefix}_${UUID.randomUUID().toString().take(8)}.png"
-        val file = File(mediaDir, name)
-        FileOutputStream(file).use { out ->
-            target.compress(Bitmap.CompressFormat.PNG, 92, out)
+        try {
+            val colors = ColorUtils.extractPaletteFromBitmap(target, 5)
+            val file = PrivateMediaFiles.allocate(context.filesDir, prefix, "png")
+            PrivateMediaFiles.write(file) { target.compress(Bitmap.CompressFormat.PNG, 92, it) }
+            return "media/${file.name}" to colors
+        } finally {
+            if (target != bitmap) target.recycle()
         }
-        if (target != bitmap) target.recycle()
-        return "media/$name" to colors
     }
 
     /**
@@ -132,13 +157,13 @@ class MediaHelper(private val context: Context) {
             }
         }
 
-        val name = "sketch_${UUID.randomUUID().toString().take(8)}.png"
-        val file = File(mediaDir, name)
-        FileOutputStream(file).use { out ->
-            bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+        try {
+            val file = PrivateMediaFiles.allocate(context.filesDir, "sketch", "png")
+            PrivateMediaFiles.write(file) { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+            return "media/${file.name}" to usedColors.toList().ifEmpty { listOf("#111111") }
+        } finally {
+            bmp.recycle()
         }
-        bmp.recycle()
-        return "media/$name" to usedColors.toList().ifEmpty { listOf("#111111") }
     }
 
     /**
@@ -401,6 +426,8 @@ class MediaHelper(private val context: Context) {
      * Saves a Bitmap to the Android Gallery (Pictures/Fleeep) and returns whether it succeeded.
      */
     fun saveBitmapToGallery(bitmap: Bitmap, displayName: String): Boolean {
+        val resolver = context.contentResolver
+        var created: Uri? = null
         return try {
             val filename = "${displayName.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_")}_${System.currentTimeMillis()}.png"
             val values = ContentValues().apply {
@@ -411,18 +438,18 @@ class MediaHelper(private val context: Context) {
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
-            val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-            resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
-            }
+            created = uri
+            val output = resolver.openOutputStream(uri, "wt") ?: error("Gallery output unavailable")
+            output.use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 95, it)) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                check(resolver.update(uri, values, null, null) > 0)
             }
             true
         } catch (_: Exception) {
+            created?.let { runCatching { resolver.delete(it, null, null) } }
             false
         }
     }
@@ -431,10 +458,9 @@ class MediaHelper(private val context: Context) {
      * Shares a Bitmap via Android's native Share Sheet using FileProvider.
      */
     fun shareBitmap(bitmap: Bitmap, namePrefix: String) {
-        val file = File(exportDir, "${namePrefix}_${System.currentTimeMillis()}.png")
-        FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
-        }
+        val prefix = namePrefix.replace(Regex("[^A-Za-z0-9_]"), "_").take(40)
+        val file = File(exportDir, "${prefix}_${UUID.randomUUID()}.png")
+        PrivateMediaFiles.write(file) { bitmap.compress(Bitmap.CompressFormat.PNG, 95, it) }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"
@@ -446,5 +472,9 @@ class MediaHelper(private val context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(chooser)
+    }
+
+    private companion object {
+        const val MAX_IMAGE_INPUT = 24 * 1024 * 1024
     }
 }

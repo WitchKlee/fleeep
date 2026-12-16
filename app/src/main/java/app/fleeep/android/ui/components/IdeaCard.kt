@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,6 +41,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -73,26 +77,29 @@ import kotlin.math.sin
 @Composable
 fun rememberLocalBitmap(relativePath: String, maxDim: Int = 720): Bitmap? {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, relativePath, maxDim) {
-        value = withContext(Dispatchers.IO) {
-            if (relativePath.isBlank()) return@withContext null
-            val file = File(context.filesDir, relativePath)
-            if (!file.exists()) return@withContext null
-            try {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
-                    sample *= 2
+    // A stable lazy item may acquire a different media path. Do not paint its previous thumbnail.
+    return key(context, relativePath, maxDim) {
+        val bitmap by produceState<Bitmap?>(initialValue = null) {
+            value = withContext(Dispatchers.IO) {
+                if (relativePath.isBlank()) return@withContext null
+                val file = File(context.filesDir, relativePath)
+                if (!file.exists()) return@withContext null
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(file.absolutePath, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.decodeFile(file.absolutePath, opts)
+                } catch (_: Exception) {
+                    null
                 }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                BitmapFactory.decodeFile(file.absolutePath, opts)
-            } catch (_: Exception) {
-                null
             }
         }
+        bitmap
     }
-    return bitmap
 }
 
 /**
@@ -119,46 +126,64 @@ fun IdeaCard(
     onClick: () -> Unit,
     onToggleCheck: (String) -> Unit,
     onToggleAudio: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showLibraryMetadata: Boolean = false
 ) {
     val c = SoftTheme.colors
     val cardShape = RoundedCornerShape(22.dp)
-    val quoteColors = if (item.type == ItemType.QUOTE) resolveSoftQuoteSurface(item.quoteBgHex()) else null
+    val quoteColors = if (item.type == ItemType.QUOTE) {
+        val bgHex = remember(item.extraJson) { item.quoteBgHex() }
+        resolveSoftQuoteSurface(bgHex)
+    } else null
     val bgColor = quoteColors?.first ?: c.bgSurface
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .softClickable(pressedScale = 0.98f, shape = cardShape, onClick = onClick),
+            .softClickable(pressedScale = 0.98f, shape = cardShape, role = Role.Button, onClick = onClick),
         shape = cardShape,
         color = bgColor,
         border = BorderStroke(1.dp, c.border),
         shadowElevation = if (c.isDark) 0.dp else 1.5.dp
     ) {
-        when (item.type) {
-            ItemType.NOTE -> NoteCardBody(item)
-            ItemType.LIST -> ListCardBody(item, onToggleCheck)
-            ItemType.IMAGE -> ImageCardBody(item)
-            ItemType.LINK -> LinkCardBody(item)
-            ItemType.PALETTE -> PaletteCardBody(item)
-            ItemType.QUOTE -> QuoteCardBody(item, quoteColors!!.second)
-            ItemType.VOICE -> VoiceCardBody(item, isPlaying, onToggleAudio)
-            ItemType.SKETCH -> SketchCardBody(item)
+        Column {
+            if (showLibraryMetadata) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(item.type.label, style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                    if (item.pinned) Icon(Icons.Rounded.PushPin, contentDescription = "已置顶",
+                        tint = c.accentText, modifier = Modifier.size(16.dp))
+                }
+            }
+            when (item.type) {
+                ItemType.NOTE -> NoteCardBody(item, showLibraryMetadata)
+                ItemType.LIST -> ListCardBody(item, onToggleCheck, showLibraryMetadata)
+                ItemType.IMAGE -> ImageCardBody(item)
+                ItemType.LINK -> LinkCardBody(item)
+                ItemType.PALETTE -> PaletteCardBody(item)
+                ItemType.QUOTE -> QuoteCardBody(item, quoteColors!!.second)
+                ItemType.VOICE -> VoiceCardBody(item, isPlaying, onToggleAudio)
+                ItemType.SKETCH -> SketchCardBody(item)
+            }
         }
     }
 }
 
 @Composable
-private fun NoteCardBody(item: IdeaItem) {
+private fun NoteCardBody(item: IdeaItem, libraryPreview: Boolean) {
     val c = SoftTheme.colors
-    Column(modifier = Modifier.padding(16.dp)) {
+    val displayTitle = item.title.ifBlank { if (libraryPreview && item.content.isBlank()) "未命名笔记" else "" }
+    Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (libraryPreview) 6.dp else 16.dp, bottom = 16.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (item.title.isNotBlank()) {
+            if (displayTitle.isNotBlank()) {
                 Text(
-                    text = item.title,
+                    text = displayTitle,
                     style = MaterialTheme.typography.titleMedium,
                     color = c.textPrimary,
                     maxLines = 2,
@@ -166,7 +191,7 @@ private fun NoteCardBody(item: IdeaItem) {
                     modifier = Modifier.weight(1f)
                 )
             }
-            if (item.pinned) {
+            if (item.pinned && !libraryPreview) {
                 Icon(
                     imageVector = Icons.Rounded.PushPin,
                     contentDescription = "已置顶",
@@ -189,10 +214,12 @@ private fun NoteCardBody(item: IdeaItem) {
 }
 
 @Composable
-private fun ListCardBody(item: IdeaItem, onToggleCheck: (String) -> Unit) {
+private fun ListCardBody(item: IdeaItem, onToggleCheck: (String) -> Unit, libraryPreview: Boolean) {
     val c = SoftTheme.colors
-    val entries = item.checklistEntries()
-    Column(modifier = Modifier.padding(16.dp)) {
+    val entries = remember(item.id, item.extraJson) { item.checklistEntries() }
+    val checked = remember(entries) { entries.count { it.checked } }
+    val reduced = SoftTheme.reducedMotion
+    Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (libraryPreview) 6.dp else 16.dp, bottom = 16.dp)) {
         if (item.title.isNotBlank()) {
             Text(
                 text = item.title,
@@ -203,20 +230,29 @@ private fun ListCardBody(item: IdeaItem, onToggleCheck: (String) -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
         }
+        if (libraryPreview) {
+            Text(
+                text = if (entries.isEmpty()) "暂无清单项目" else "$checked / ${entries.size} 项完成",
+                style = MaterialTheme.typography.labelMedium,
+                color = c.textSecondary
+            )
+            if (entries.isNotEmpty()) Spacer(Modifier.height(4.dp))
+        }
         entries.take(5).forEach { entry ->
             val iconTint by animateColorAsState(
                 targetValue = if (entry.checked) c.ink else c.iconMuted,
-                animationSpec = tween(SoftMotion.FastMs, easing = SoftStandardEasing),
+                animationSpec = tween(if (reduced) 0 else SoftMotion.FastMs, easing = SoftStandardEasing),
                 label = "check_tint"
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .softClickable(pressedScale = 0.98f, shape = RoundedCornerShape(10.dp)) {
+                    .then(if (libraryPreview) Modifier.heightIn(min = 48.dp) else Modifier)
+                    .softClickable(pressedScale = 0.98f, shape = RoundedCornerShape(10.dp), role = Role.Button) {
                         onToggleCheck(entry.id)
                     }
                     .padding(vertical = 3.5.dp),
-                verticalAlignment = Alignment.Top
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = if (entry.checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
@@ -252,7 +288,8 @@ private fun ListCardBody(item: IdeaItem, onToggleCheck: (String) -> Unit) {
 @Composable
 private fun ImageCardBody(item: IdeaItem) {
     val c = SoftTheme.colors
-    val bitmap = rememberLocalBitmap(item.mediaPath(), maxDim = 680)
+    val mediaPath = remember(item.extraJson) { item.mediaPath() }
+    val bitmap = rememberLocalBitmap(mediaPath, maxDim = 680)
     Column {
         if (bitmap != null) {
             val ratio = (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.65f, 1.55f)
@@ -312,8 +349,8 @@ private fun ImageCardBody(item: IdeaItem) {
 @Composable
 private fun LinkCardBody(item: IdeaItem) {
     val c = SoftTheme.colors
-    val domain = item.linkDomain()
-    val cover = rememberLocalBitmap(item.mediaPath(), maxDim = 600)
+    val (domain, url, mediaPath) = remember(item.extraJson) { Triple(item.linkDomain(), item.linkUrl(), item.mediaPath()) }
+    val cover = rememberLocalBitmap(mediaPath, maxDim = 600)
     Column {
         if (cover != null) {
             Image(
@@ -327,7 +364,7 @@ private fun LinkCardBody(item: IdeaItem) {
         }
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = item.title.ifBlank { domain.ifBlank { item.linkUrl() } },
+                text = item.title.ifBlank { domain.ifBlank { url } },
                 style = MaterialTheme.typography.titleMedium,
                 color = c.textPrimary,
                 maxLines = 2,
@@ -385,7 +422,7 @@ private fun LinkCardBody(item: IdeaItem) {
 @Composable
 private fun PaletteCardBody(item: IdeaItem) {
     val c = SoftTheme.colors
-    val colors = item.paletteColors().ifEmpty { listOf("#ECEAE4", "#CDCFC6", "#66705F") }
+    val colors = remember(item.extraJson) { item.paletteColors().ifEmpty { listOf("#ECEAE4", "#CDCFC6", "#66705F") } }
     Column {
         colors.forEach { hex ->
             val bg = ColorUtils.parseComposeColor(hex)
@@ -435,7 +472,7 @@ private fun QuoteCardBody(item: IdeaItem, fg: Color) {
             maxLines = 6,
             overflow = TextOverflow.Ellipsis
         )
-        val author = item.quoteAuthor()
+        val author = remember(item.extraJson) { item.quoteAuthor() }
         if (author.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
             Text(
@@ -456,8 +493,12 @@ private fun VoiceCardBody(
     onToggleAudio: () -> Unit
 ) {
     val c = SoftTheme.colors
-    val samples = item.audioWaveform().ifEmpty {
-        listOf(0.25f, 0.55f, 0.4f, 0.85f, 0.65f, 0.35f, 0.75f, 0.5f, 0.9f, 0.45f, 0.6f, 0.3f)
+    val (samples, duration) = remember(item.extraJson) {
+        val raw = item.audioWaveform().ifEmpty {
+            listOf(0.25f, 0.55f, 0.4f, 0.85f, 0.65f, 0.35f, 0.75f, 0.5f, 0.9f, 0.45f, 0.6f, 0.3f)
+        }
+        val preview = if (raw.size <= 72) raw else List(72) { i -> raw[(i.toLong() * (raw.size - 1) / 71).toInt()] }
+        preview to ColorUtils.formatDuration(item.audioDurationMs())
     }
     Column(modifier = Modifier.padding(16.dp)) {
         if (item.title.isNotBlank()) {
@@ -476,8 +517,8 @@ private fun VoiceCardBody(
         ) {
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .softClickable(pressedScale = 0.92f, shape = CircleShape, onClick = onToggleAudio)
+                    .size(48.dp)
+                    .softClickable(pressedScale = 0.92f, shape = CircleShape, role = Role.Button, onClick = onToggleAudio)
                     .background(c.ink),
                 contentAlignment = Alignment.Center
             ) {
@@ -499,7 +540,7 @@ private fun VoiceCardBody(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = ColorUtils.formatDuration(item.audioDurationMs()),
+                text = duration,
                 style = MaterialTheme.typography.labelSmall,
                 color = c.textTertiary
             )
@@ -520,7 +561,8 @@ private fun VoiceCardBody(
 @Composable
 private fun SketchCardBody(item: IdeaItem) {
     val c = SoftTheme.colors
-    val bitmap = rememberLocalBitmap(item.mediaPath(), maxDim = 640)
+    val mediaPath = remember(item.extraJson) { item.mediaPath() }
+    val bitmap = rememberLocalBitmap(mediaPath, maxDim = 640)
     Column {
         if (bitmap != null) {
             Image(

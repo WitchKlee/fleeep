@@ -4,30 +4,84 @@ import android.app.Application
 import android.content.Context
 import android.media.MediaPlayer
 import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.fleeep.android.RootTab
+import app.fleeep.android.ScreenRoute
 import app.fleeep.android.data.FleeepRepository
 import app.fleeep.android.model.Board
 import app.fleeep.android.model.BoardViewMode
 import app.fleeep.android.model.CanvasPlacement
 import app.fleeep.android.model.IdeaItem
 import app.fleeep.android.model.ItemType
+import app.fleeep.android.model.NoteEditorDraft
 import app.fleeep.android.model.SortOrder
 import app.fleeep.android.ui.theme.ThemeMode
 import app.fleeep.android.util.ColorUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal enum class LibraryLoad { LOADING, READY, FAILED }
+
+internal data class SearchReceipt(
+    val source: List<IdeaItem>,
+    val query: String,
+    val type: ItemType?,
+    val color: String?,
+    val matches: List<IdeaItem>
+) {
+    fun isCurrent(source: List<IdeaItem>, query: String, type: ItemType?, color: String?): Boolean =
+        this.source === source && this.query == query && this.type == type && this.color == color
+}
 
 class FleeepViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = FleeepRepository(application.applicationContext)
+    internal var rootTab by mutableStateOf(RootTab.HOME)
+    internal var route by mutableStateOf<ScreenRoute>(ScreenRoute.Tabs)
+    internal var pendingImageBoardId by mutableStateOf<String?>(null)
+    internal var pendingImageOrigin by mutableStateOf<ScreenRoute?>(null)
+    private var editingText by mutableStateOf<Pair<String, NoteEditorDraft>?>(null)
+
+    internal fun activeNoteDraft(itemId: String): NoteEditorDraft? =
+        editingText?.takeIf { it.first == itemId }?.second
+
+    internal fun updateNoteDraft(itemId: String, draft: NoteEditorDraft) {
+        if ((route as? ScreenRoute.Editor)?.item?.id == itemId) editingText = itemId to draft
+    }
+
+    internal fun clearNoteDraft(itemId: String) {
+        if (editingText?.first == itemId) editingText = null
+    }
+
+    private val _libraryLoad = MutableStateFlow(LibraryLoad.LOADING)
+    internal val libraryLoad = _libraryLoad.asStateFlow()
+    private var libraryJob: Job? = null
+    private val editorWrites = Mutex()
+    private val _editorWriting = MutableStateFlow<ScreenRoute.Editor?>(null)
+    internal val editorWriting = _editorWriting.asStateFlow()
+    private val backupJob = Mutex()
+
     private val uiPrefs = application.getSharedPreferences("fleeep_ui_prefs", Context.MODE_PRIVATE)
 
     private val _themeMode = MutableStateFlow(
@@ -44,10 +98,10 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
     val boards: StateFlow<List<Board>> = repository.boards
     val placements: StateFlow<Map<Pair<String, String>, CanvasPlacement>> = repository.placements
 
-    private val _sortOrder = MutableStateFlow(SortOrder.NEWEST)
+    private val _sortOrder = MutableStateFlow(SortOrder.entries.firstOrNull { it.name == uiPrefs.getString("sort_order", null) } ?: SortOrder.NEWEST)
     val sortOrder: StateFlow<SortOrder> = _sortOrder.asStateFlow()
 
-    private val _isTwoColumn = MutableStateFlow(true)
+    private val _isTwoColumn = MutableStateFlow(uiPrefs.getBoolean("two_column", true))
     val isTwoColumn: StateFlow<Boolean> = _isTwoColumn.asStateFlow()
 
     private val _memoryDismissed = MutableStateFlow(false)
@@ -73,53 +127,127 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
     private var mediaPlayer: MediaPlayer? = null
 
     val sortedItems: StateFlow<List<IdeaItem>> = combine(items, sortOrder) { list, sort ->
-        when (sort) {
-            SortOrder.NEWEST -> list.sortedByDescending { it.updatedAt }
-            SortOrder.OLDEST -> list.sortedBy { it.createdAt }
-            SortOrder.PINNED_FIRST -> list.sortedWith(
-                compareByDescending<IdeaItem> { it.pinned }.thenByDescending { it.updatedAt }
-            )
+        withContext(Dispatchers.Default) {
+            when (sort) {
+                SortOrder.NEWEST -> list.sortedByDescending { it.updatedAt }
+                SortOrder.OLDEST -> list.sortedBy { it.createdAt }
+                SortOrder.PINNED_FIRST -> list.sortedWith(
+                    compareByDescending<IdeaItem> { it.pinned }.thenByDescending { it.updatedAt }
+                )
+            }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val memoryItem: StateFlow<IdeaItem?> = combine(items, _memoryDismissed, _memorySeed) { list, dismissed, seed ->
         if (dismissed || list.isEmpty()) null
-        else {
-            val candidates = list.sortedBy { it.createdAt }
-            candidates[seed % candidates.size]
+        else withContext(Dispatchers.Default) {
+            if (seed == 0) list.minByOrNull { it.createdAt }
+            else list.sortedBy { it.createdAt }[Math.floorMod(seed, list.size)]
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val searchResults: StateFlow<List<IdeaItem>> = combine(
-        items, searchQuery, searchTypeFilter, searchColorHex
-    ) { list, query, typeFilter, colorHex ->
-        val q = query.trim().lowercase()
-        list.filter { item ->
-            val typeOk = typeFilter == null || item.type == typeFilter
-            val queryOk = if (q.isEmpty()) true else {
-                item.title.lowercase().contains(q) ||
-                    item.content.lowercase().contains(q) ||
-                    item.linkUrl().lowercase().contains(q) ||
-                    item.quoteAuthor().lowercase().contains(q) ||
-                    item.paletteColors().any { it.lowercase().contains(q) } ||
-                    item.checklistEntries().any { it.text.lowercase().contains(q) }
-            }
-            val colorOk = if (colorHex == null) true else {
-                val allItemColors = buildList {
-                    addAll(item.dominantColors)
-                    if (item.type == ItemType.PALETTE) addAll(item.paletteColors())
-                    if (item.type == ItemType.QUOTE) add(item.quoteBgHex())
-                }
-                allItemColors.any { ColorUtils.matchesFilterColor(it, colorHex) }
-            }
-            typeOk && queryOk && colorOk
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val searchInput = combine(
+        combine(items, searchQuery, searchTypeFilter, searchColorHex) { list, query, type, color ->
+            SearchReceipt(list, query, type, color, emptyList())
+        },
+        snapshotFlow { route is ScreenRoute.Search }
+    ) { filters, visible -> filters.takeIf { visible } }
+    private val _searchReceipt = MutableStateFlow<SearchReceipt?>(null)
+    internal val searchReceipt = _searchReceipt.asStateFlow()
 
     init {
+        loadLibrary()
         viewModelScope.launch {
-            repository.initialize()
+            searchInput.collectLatest { input ->
+                if (input == null) {
+                    _searchReceipt.value = null
+                    return@collectLatest
+                }
+                val found = withContext(Dispatchers.Default) {
+                    val coroutine = currentCoroutineContext()
+                    val query = input.query.trim().lowercase()
+                    input.source.filter { item ->
+                        coroutine.ensureActive()
+                        if (input.type != null && item.type != input.type) return@filter false
+                        val matchesText = query.isEmpty() ||
+                            item.title.contains(query, ignoreCase = true) ||
+                            item.content.contains(query, ignoreCase = true) ||
+                            when (item.type) {
+                                ItemType.LINK -> item.linkUrl().contains(query, ignoreCase = true)
+                                ItemType.QUOTE -> item.quoteAuthor().contains(query, ignoreCase = true)
+                                ItemType.PALETTE -> item.paletteColors().any { it.contains(query, ignoreCase = true) }
+                                ItemType.LIST -> item.checklistEntries().any { it.text.contains(query, ignoreCase = true) }
+                                else -> false
+                            }
+                        if (!matchesText) return@filter false
+                        val color = input.color ?: return@filter true
+                        item.dominantColors.any { ColorUtils.matchesFilterColor(it, color) } ||
+                            when (item.type) {
+                                ItemType.PALETTE -> item.paletteColors().any { ColorUtils.matchesFilterColor(it, color) }
+                                ItemType.QUOTE -> ColorUtils.matchesFilterColor(item.quoteBgHex(), color)
+                                else -> false
+                            }
+                    }
+                }
+                _searchReceipt.value = input.copy(matches = found)
+            }
         }
+    }
+
+    internal fun loadLibrary() {
+        if (libraryJob?.isActive == true) return
+        _libraryLoad.value = LibraryLoad.LOADING
+        libraryJob = viewModelScope.launch {
+            try {
+                repository.initialize()
+                _libraryLoad.value = LibraryLoad.READY
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _libraryLoad.value = LibraryLoad.FAILED
+            }
+        }
+    }
+
+    private suspend fun libraryReady(): Boolean {
+        if (libraryLoad.first { it != LibraryLoad.LOADING } == LibraryLoad.READY) return true
+        showMessage("本地笔记库暂不可用，请先重试")
+        return false
+    }
+
+    internal fun saveSearchAsBoard(expected: SearchReceipt?, name: String, onCreated: (Board) -> Unit) {
+        if (expected == null || !expected.isCurrent(items.value, searchQuery.value, searchTypeFilter.value, searchColorHex.value)
+            || expected.matches.isEmpty() || libraryLoad.value != LibraryLoad.READY) return
+        val ids = expected.matches.map { it.id }
+        createBoard(name, itemIds = ids, onCreated = onCreated)
+    }
+
+    /** A composition can stop awaiting (e.g. rotation) without cancelling a write already handed to this VM. */
+    internal suspend fun saveEditorItem(origin: ScreenRoute.Editor, item: IdeaItem): Boolean {
+        if (route !== origin || origin.item.id != item.id || _editorWriting.value != null) return false
+        _editorWriting.value = origin
+        return viewModelScope.async {
+            try {
+                editorWrites.withLock {
+                    if (route !== origin || !libraryReady() || route !== origin) return@withLock false
+                    val stored = items.value.firstOrNull { it.id == item.id }
+                    if (stored != null && stored == item.copy(updatedAt = stored.updatedAt)) return@withLock true
+                    saveToRepository(item)
+                }
+            } finally {
+                if (_editorWriting.value === origin) _editorWriting.value = null
+            }
+        }.await()
+    }
+
+    private suspend fun saveToRepository(item: IdeaItem): Boolean = try {
+        repository.saveItem(item)
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        showMessage("未能确认保存，编辑内容仍在原处，请重试")
+        false
     }
 
     fun showMessage(msg: String) {
@@ -132,6 +260,7 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleLayout() {
         _isTwoColumn.value = !_isTwoColumn.value
+        uiPrefs.edit().putBoolean("two_column", _isTwoColumn.value).apply()
     }
 
     fun cycleSortOrder() {
@@ -141,6 +270,7 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
             SortOrder.OLDEST -> SortOrder.NEWEST
         }
         _sortOrder.value = next
+        uiPrefs.edit().putString("sort_order", next.name).apply()
         showMessage("排序方式：${next.label}")
     }
 
@@ -172,8 +302,7 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveItem(item: IdeaItem, onSaved: ((IdeaItem) -> Unit)? = null) {
         viewModelScope.launch {
-            repository.saveItem(item)
-            onSaved?.invoke(item)
+            if (libraryReady() && saveToRepository(item)) onSaved?.invoke(item)
         }
     }
 
@@ -185,16 +314,28 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repository.toggleChecklistEntry(itemId, entryId) }
     }
 
-    fun deleteItem(itemId: String) {
+    fun deleteItem(itemId: String, onDeleted: (() -> Unit)? = null) {
         if (_playingItemId.value == itemId) stopAudio()
         viewModelScope.launch {
-            repository.deleteItem(itemId)
-            showMessage("已删除")
+            editorWrites.withLock {
+                if (!libraryReady()) return@withLock
+                try {
+                    repository.deleteItem(itemId)
+                    clearNoteDraft(itemId)
+                    showMessage("已删除")
+                    onDeleted?.invoke()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    showMessage("删除未完成，请重试")
+                }
+            }
         }
     }
 
     fun importImageItem(uri: Uri, boardId: String?, onCreated: (IdeaItem) -> Unit) {
         viewModelScope.launch {
+            if (uri.scheme != "content" || !libraryReady()) return@launch
             val res = withContext(Dispatchers.IO) { repository.media.importImageFromUri(uri) }
             if (res == null) {
                 showMessage("读取图片失败")
@@ -208,8 +349,7 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
                 dominantColors = colors,
                 boardIds = if (boardId != null) listOf(boardId) else emptyList()
             )
-            repository.saveItem(item)
-            onCreated(item)
+            if (saveToRepository(item)) onCreated(item)
         }
     }
 
@@ -227,9 +367,16 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
 
     fun createBoard(name: String, description: String = "", itemIds: List<String> = emptyList(), onCreated: ((Board) -> Unit)? = null) {
         viewModelScope.launch {
-            val b = repository.createBoard(name, description, itemIds)
-            showMessage("已创建看板「${b.name}」")
-            onCreated?.invoke(b)
+            if (!libraryReady()) return@launch
+            try {
+                val b = repository.createBoard(name, description, itemIds)
+                showMessage("已创建看板「${b.name}」")
+                onCreated?.invoke(b)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showMessage("看板未能创建，请重试")
+            }
         }
     }
 
@@ -307,21 +454,50 @@ class FleeepViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun exportBackup(uri: Uri) {
+    private fun handleBackupDocument(uri: Uri, action: suspend () -> Unit) {
+        if (uri.scheme != "content") {
+            showMessage("请选择系统文件管理器中的备份文件")
+            return
+        }
         viewModelScope.launch {
-            val ok = repository.exportBackupJson(uri)
-            showMessage(if (ok) "备份已导出" else "备份导出失败")
+            if (!backupJob.tryLock()) {
+                showMessage("已有备份操作正在进行")
+                return@launch
+            }
+            try {
+                if (libraryReady()) action()
+            } finally {
+                backupJob.unlock()
+            }
         }
     }
 
-    fun importBackup(uri: Uri) {
-        viewModelScope.launch {
-            val count = repository.importBackupJson(uri)
-            showMessage(if (count >= 0) "已恢复 $count 条灵感记录" else "备份文件解析失败")
+    fun exportBackup(uri: Uri) = handleBackupDocument(uri) {
+        val ok = repository.exportBackupJson(uri)
+        showMessage(if (ok) "资料备份已导出（不含附件文件）" else "备份导出失败，请修改位置后重试")
+    }
+
+    fun importBackup(uri: Uri) = handleBackupDocument(uri) {
+        val result = repository.importBackupDetailed(uri)
+        if (result == null) {
+            showMessage("未能读取或验证备份，没有覆盖本机记录")
+        } else {
+            val message = buildString {
+                append("新增 ").append(result.importedItems).append(" 条，本机记录已保留")
+                if (result.conflictsPreserved > 0) append("；冲突版本已保留")
+                if (result.missingAttachments > 0) append("；").append(result.missingAttachments).append(" 条缺少附件")
+                if (result.refreshPending) append("；请重试加载以刷新列表")
+            }
+            showMessage(message)
+            if (result.refreshPending) _libraryLoad.value = LibraryLoad.FAILED
         }
     }
 
     fun handleSharedText(text: String) {
+        if (text.length > 256_000) {
+            showMessage("分享的文字太长，请分段导入")
+            return
+        }
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val urlRegex = Regex("https?://\\S+")

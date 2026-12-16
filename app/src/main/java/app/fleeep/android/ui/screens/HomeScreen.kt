@@ -1,18 +1,16 @@
 package app.fleeep.android.ui.screens
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,16 +18,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -46,11 +49,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,186 +93,184 @@ fun HomeScreen(
     onDismissMemory: () -> Unit,
     onOpenItem: (IdeaItem) -> Unit,
     onToggleCheck: (String, String) -> Unit,
-    onToggleAudio: (IdeaItem) -> Unit
+    onToggleAudio: (IdeaItem) -> Unit,
+    onNewNote: (() -> Unit)? = null,
+    sortLabel: String? = null,
+    isLoading: Boolean = false,
+    loadFailed: Boolean = false,
+    onRetryLoad: (() -> Unit)? = null
 ) {
     val c = SoftTheme.colors
-    val reduced = SoftTheme.reducedMotion
-    val animMs = if (reduced) 0 else SoftMotion.NormalMs
+    val animMs = if (SoftTheme.reducedMotion) 0 else SoftMotion.NormalMs
+    var sectionName by rememberSaveable { mutableStateOf(HomeCollection.ALL.name) }
+    val section = HomeCollection.entries.firstOrNull { it.name == sectionName } ?: HomeCollection.ALL
+    val shown = remember(items, section) { filterHomeItems(items, section) }
+    val memory = memoryItem.takeIf { section == HomeCollection.ALL }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(c.bgPrimary)
-            .statusBarsPadding()
+        modifier = Modifier.fillMaxSize().background(c.bgPrimary).statusBarsPadding()
     ) {
-        // Top pill search bar + matte circular settings button (layout preserved, Soft Agent UI restyled)
+        HomeToolbar(isTwoColumn, sortLabel, onOpenSearch, onToggleLayout, onCycleSort, onOpenSettings)
+
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .softClickable(
-                        pressedScale = 0.99f,
-                        shape = RoundedCornerShape(999.dp),
-                        onClick = onOpenSearch
-                    ),
-                shape = RoundedCornerShape(999.dp),
-                color = c.bgSurface,
-                border = BorderStroke(1.dp, c.border),
-                shadowElevation = if (c.isDark) 0.dp else 1.5.dp
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 16.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "搜索",
-                        tint = c.iconMuted,
-                        modifier = Modifier.size(21.dp)
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "搜索",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = c.textTertiary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onToggleLayout, modifier = Modifier.size(38.dp)) {
-                        Icon(
-                            imageVector = if (isTwoColumn) Icons.Rounded.ViewAgenda else Icons.Rounded.ViewModule,
-                            contentDescription = "切换布局",
-                            tint = c.textSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(onClick = onCycleSort, modifier = Modifier.size(38.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapVert,
-                            contentDescription = "排序",
-                            tint = c.textSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+            Column(Modifier.weight(1f)) {
+                Text("笔记库", style = MaterialTheme.typography.headlineMedium, color = c.textPrimary,
+                    modifier = Modifier.semantics { heading() })
+                val subtitle = when {
+                    isLoading -> "正在读取"
+                    loadFailed -> "读取失败"
+                    section == HomeCollection.ALL -> "${items.size} 项"
+                    else -> "${shown.size} 项 · ${section.label}"
                 }
+                val visibleSort = sortLabel?.takeIf { !isLoading && !loadFailed && it.isNotBlank() }
+                Text(if (visibleSort == null) subtitle else "$subtitle · $visibleSort",
+                    style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
             }
-            Spacer(Modifier.width(10.dp))
-            SoftCircleButton(
-                icon = Icons.Rounded.Tune,
-                contentDescription = "设置与备份",
-                onClick = onOpenSettings,
-                size = 48.dp,
-                iconSize = 21.dp,
-                containerColor = c.bgSurface,
-                iconTint = c.textPrimary,
-                borderColor = c.border,
-                elevation = if (c.isDark) 0.dp else 1.5.dp
+            if (onNewNote != null) LibraryAction(
+                "新建笔记", onNewNote, prominent = true, enabled = !isLoading && !loadFailed
             )
         }
 
-        if (items.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
+        if (!loadFailed && !isLoading && items.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().selectableGroup()
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "每一个灵感，都触手可及",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = c.textPrimary
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "点击右下角 + 按钮，随时记下笔记、图片或色卡",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = c.textTertiary
-                    )
+                items(HomeCollection.entries, key = { it.name }) { filter ->
+                    CollectionPill(filter.label, selected = section == filter) { sectionName = filter.name }
                 }
             }
-        } else {
-            AnimatedContent(
-                targetState = isTwoColumn,
-                transitionSpec = {
-                    fadeIn(tween(animMs, easing = SoftStandardEasing)) togetherWith
-                        fadeOut(tween(animMs / 2, easing = SoftStandardEasing))
-                },
-                label = "home_layout_switch",
-                modifier = Modifier.fillMaxSize()
-            ) { twoCol ->
-                if (twoCol) {
-                    LazyVerticalStaggeredGrid(
-                        columns = StaggeredGridCells.Fixed(2),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalItemSpacing = 12.dp,
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        item(span = StaggeredGridItemSpan.FullLine, key = "memory_banner_slot") {
-                            AnimatedVisibility(
-                                visible = memoryItem != null,
-                                enter = fadeIn(tween(animMs)) + expandVertically(tween(animMs)),
-                                exit = fadeOut(tween(animMs)) + shrinkVertically(tween(animMs))
-                            ) {
-                                memoryItem?.let { mem ->
-                                    MemoryBanner(
-                                        item = mem,
-                                        onClick = { onOpenItem(mem) },
-                                        onShuffle = onShuffleMemory,
-                                        onDismiss = onDismissMemory
-                                    )
-                                }
-                            }
+        }
+
+        when {
+            isLoading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                LibraryStatus("正在读取笔记…", loading = true)
+            }
+            loadFailed -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                LibraryStatus("笔记暂时无法读取", "请重试。现有记录不会被清空。",
+                    action = "重试", onAction = onRetryLoad)
+            }
+            shown.isEmpty() -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                when {
+                    items.isEmpty() -> LibraryStatus("从第一篇笔记开始", "也可以用底部的加号随时添加其他素材。")
+                    else -> LibraryStatus("暂无${section.label}", "换个筛选继续浏览。",
+                        action = "查看全部", onAction = { sectionName = HomeCollection.ALL.name })
+                }
+            }
+            else -> key(section) {
+                val listState = rememberLazyListState()
+                val gridState = rememberLazyStaggeredGridState()
+                val padding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp)
+                val card: @Composable (IdeaItem) -> Unit = { item ->
+                    IdeaCard(
+                        item = item, isPlaying = playingItemId == item.id,
+                        onClick = { onOpenItem(item) }, onToggleCheck = { entryId -> onToggleCheck(item.id, entryId) },
+                        onToggleAudio = { onToggleAudio(item) }, showLibraryMetadata = true
+                    )
+                }
+                val banner: @Composable (IdeaItem) -> Unit = { item ->
+                    MemoryBanner(item, onClick = { onOpenItem(item) }, onShuffle = onShuffleMemory, onDismiss = onDismissMemory)
+                }
+                AnimatedContent(
+                    targetState = isTwoColumn,
+                    transitionSpec = {
+                        fadeIn(tween(animMs, easing = SoftStandardEasing)) togetherWith
+                            fadeOut(tween(animMs / 2, easing = SoftStandardEasing))
+                    },
+                    label = "home_layout_switch",
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) { twoCol ->
+                    if (twoCol) {
+                        LazyVerticalStaggeredGrid(
+                            columns = StaggeredGridCells.Fixed(2),
+                            state = gridState,
+                            contentPadding = padding,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalItemSpacing = 12.dp,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            if (memory != null) item(span = StaggeredGridItemSpan.FullLine, key = "library:memory") { banner(memory) }
+                            items(shown, key = { "library:item:" + it.id }, contentType = { it.type }) { card(it) }
                         }
-                        items(items, key = { it.id }) { item ->
-                            IdeaCard(
-                                item = item,
-                                isPlaying = playingItemId == item.id,
-                                onClick = { onOpenItem(item) },
-                                onToggleCheck = { entryId -> onToggleCheck(item.id, entryId) },
-                                onToggleAudio = { onToggleAudio(item) }
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        item(key = "memory_banner_slot") {
-                            AnimatedVisibility(
-                                visible = memoryItem != null,
-                                enter = fadeIn(tween(animMs)) + expandVertically(tween(animMs)),
-                                exit = fadeOut(tween(animMs)) + shrinkVertically(tween(animMs))
-                            ) {
-                                memoryItem?.let { mem ->
-                                    MemoryBanner(
-                                        item = mem,
-                                        onClick = { onOpenItem(mem) },
-                                        onShuffle = onShuffleMemory,
-                                        onDismiss = onDismissMemory
-                                    )
-                                }
-                            }
-                        }
-                        items(items, key = { it.id }) { item ->
-                            IdeaCard(
-                                item = item,
-                                isPlaying = playingItemId == item.id,
-                                onClick = { onOpenItem(item) },
-                                onToggleCheck = { entryId -> onToggleCheck(item.id, entryId) },
-                                onToggleAudio = { onToggleAudio(item) }
-                            )
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = padding,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            if (memory != null) item(key = "library:memory") { banner(memory) }
+                            items(shown, key = { "library:item:" + it.id }, contentType = { it.type }) { card(it) }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeToolbar(
+    twoColumn: Boolean,
+    sortLabel: String?,
+    onOpenSearch: () -> Unit,
+    onToggleLayout: () -> Unit,
+    onCycleSort: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val c = SoftTheme.colors
+    val shadow = if (c.isDark) 0.dp else 1.dp
+    val search: @Composable (Modifier) -> Unit = { modifier ->
+        val pill = RoundedCornerShape(999.dp)
+        Surface(
+            modifier = modifier.heightIn(min = 48.dp)
+                .softClickable(pressedScale = 0.99f, shape = pill, role = Role.Button, onClick = onOpenSearch),
+            shape = pill, color = c.bgSurface, border = BorderStroke(1.dp, c.border), shadowElevation = shadow
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp), tint = c.textSecondary)
+                Text("搜索笔记", color = c.textSecondary, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    val actions: @Composable () -> Unit = {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            SoftCircleButton(
+                icon = if (twoColumn) Icons.Rounded.ViewAgenda else Icons.Rounded.ViewModule,
+                contentDescription = if (twoColumn) "切换为列表" else "切换为双列",
+                size = 48.dp, iconSize = 20.dp, onClick = onToggleLayout, elevation = shadow
+            )
+            SoftCircleButton(
+                icon = Icons.Rounded.SwapVert,
+                contentDescription = if (sortLabel.isNullOrBlank()) "切换排序" else "当前：$sortLabel，点击切换排序",
+                size = 48.dp, iconSize = 20.dp, onClick = onCycleSort, elevation = shadow
+            )
+            SoftCircleButton(
+                icon = Icons.Rounded.Tune, contentDescription = "设置与备份",
+                size = 48.dp, iconSize = 20.dp, onClick = onOpenSettings, elevation = shadow
+            )
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        if (maxWidth < 315.dp || LocalDensity.current.fontScale >= 1.4f) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.End) {
+                search(Modifier.fillMaxWidth())
+                actions()
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                search(Modifier.weight(1f))
+                actions()
             }
         }
     }
@@ -344,7 +355,7 @@ private fun MemoryBanner(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onShuffle, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = onShuffle, modifier = Modifier.size(48.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Shuffle,
                     contentDescription = "换一条回忆",
@@ -352,7 +363,7 @@ private fun MemoryBanner(
                     modifier = Modifier.size(18.dp)
                 )
             }
-            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "关闭回忆",

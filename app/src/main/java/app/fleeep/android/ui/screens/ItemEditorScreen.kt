@@ -10,6 +10,7 @@ import android.graphics.Color as AndroidColor
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -41,6 +43,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -87,10 +91,13 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -102,9 +109,17 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,6 +129,7 @@ import app.fleeep.android.model.Board
 import app.fleeep.android.model.ChecklistEntry
 import app.fleeep.android.model.IdeaItem
 import app.fleeep.android.model.ItemType
+import app.fleeep.android.model.NoteEditorDraft
 import app.fleeep.android.model.SketchPoint
 import app.fleeep.android.model.SketchStroke
 import app.fleeep.android.ui.components.SoftCircleButton
@@ -124,6 +140,7 @@ import app.fleeep.android.ui.components.softClickable
 import app.fleeep.android.ui.theme.FleeepColors
 import app.fleeep.android.ui.theme.SoftTheme
 import app.fleeep.android.util.ColorUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -139,22 +156,56 @@ fun ItemEditorScreen(
     mediaHelper: MediaHelper,
     playingItemId: String?,
     onBack: () -> Unit,
-    onSave: (IdeaItem) -> Unit,
+    onSave: suspend (IdeaItem) -> Boolean,
     onDelete: (String) -> Unit,
     onExtractPalette: (IdeaItem) -> Unit,
     onExportPalette: (String, List<String>, Boolean) -> Unit,
     onToggleAudio: (IdeaItem) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    isActive: Boolean = true,
+    noteDraft: NoteEditorDraft? = null,
+    onNoteDraftChange: (NoteEditorDraft) -> Unit = {},
+    persistedItem: IdeaItem? = null,
+    persistentWriteInFlight: Boolean = false
 ) {
     val c = SoftTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    var title by remember(initialItem.id) { mutableStateOf(initialItem.title) }
-    var content by remember(initialItem.id) { mutableStateOf(initialItem.content) }
-    var pinned by remember(initialItem.id) { mutableStateOf(initialItem.pinned) }
+    val focus = LocalFocusManager.current
+    val active by rememberUpdatedState(isActive)
+    val sharedWritePending by rememberUpdatedState(persistentWriteInFlight)
+    val latestSave by rememberUpdatedState(onSave)
+    val latestBack by rememberUpdatedState(onBack)
+    val isNote = initialItem.type == ItemType.NOTE
+    // The route may still describe the pre-autosave note after an Activity recreation.
+    val initialPersisted = remember(initialItem.id) {
+        persistedItem?.takeIf { isNote && it.id == initialItem.id && it.type == ItemType.NOTE }
+    }
+    val seed = initialPersisted ?: initialItem
+    val wasPersisted = isExisting || initialPersisted != null
+    var title by remember(initialItem.id) {
+        mutableStateOf(if (isNote) noteDraft?.title ?: seed.title else seed.title)
+    }
+    var content by remember(initialItem.id) {
+        mutableStateOf(if (isNote) noteDraft?.content ?: seed.content else seed.content)
+    }
+    var noteTitle by remember(initialItem.id) { mutableStateOf(TextFieldValue(title)) }
+    var noteBody by remember(initialItem.id) { mutableStateOf(TextFieldValue(content)) }
+    val bodyFocus = remember(initialItem.id) { FocusRequester() }
+    val composing = isNote && (noteTitle.composition != null || noteBody.composition != null)
+    var pinned by remember(initialItem.id) { mutableStateOf(seed.pinned) }
     val selectedBoardIds = remember(initialItem.id) {
-        mutableStateListOf<String>().apply { addAll(initialItem.boardIds) }
+        mutableStateListOf<String>().apply { addAll(seed.boardIds) }
+    }
+
+    fun publishNoteTextWhenCommitted() {
+        if (noteTitle.composition == null && noteBody.composition == null &&
+            (title != noteTitle.text || content != noteBody.text)
+        ) {
+            title = noteTitle.text
+            content = noteBody.text
+            onNoteDraftChange(NoteEditorDraft(title, content))
+        }
     }
 
     val checklist = remember(initialItem.id) {
@@ -199,7 +250,38 @@ fun ItemEditorScreen(
     }
     val redoStack = remember(initialItem.id) { mutableStateListOf<SketchStroke>() }
 
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember(initialItem.id) { mutableStateOf(false) }
+    var showLeaveConfirm by remember(initialItem.id) { mutableStateOf(false) }
+    var imageImporting by remember(initialItem.id) { mutableStateOf(false) }
+
+    fun fieldsNow() = EditorFields(
+        title, content, pinned, selectedBoardIds.toList(),
+        if (initialItem.type == ItemType.LIST) checklist.filter { it.text.isNotBlank() } else emptyList(),
+        linkUrl, quoteAuthor, quoteBgHex, paletteColors.toList(), mediaPath,
+        dominantColors, audioDurationMs, waveform.toList(), sketchStrokes.toList()
+    )
+    val baseline = remember(initialItem.id) {
+        fieldsNow().copy(title = seed.title, content = seed.content)
+    }
+    var writes by remember(initialItem.id) {
+        mutableStateOf(EditorWriteState(committed = baseline.takeIf { wasPersisted }))
+    }
+    fun isDirty() = fieldsNow() != (writes.committed ?: baseline) || isRecording ||
+        (isNote && (noteTitle.composition != null || noteBody.composition != null))
+    val busy = writes.pending != null || imageImporting || persistentWriteInFlight
+
+    LaunchedEffect(initialItem.id, persistedItem, persistentWriteInFlight) {
+        if (!isNote || !active || sharedWritePending || writes.pending != null) return@LaunchedEffect
+        val stored = persistedItem?.takeIf { it.id == initialItem.id && it.type == ItemType.NOTE }
+            ?: return@LaunchedEffect
+        // An earlier composition may have gone away before its VM-owned write returned.
+        // Use that persisted snapshot only as the comparison baseline, never as the live text.
+        val ack = baseline.copy(title = stored.title, content = stored.content, pinned = stored.pinned,
+            boardIds = stored.boardIds, dominantColors = stored.dominantColors)
+        if (writes.committed != ack) {
+            writes = writes.copy(committed = ack, failed = writes.failed?.takeUnless { it == ack })
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -266,73 +348,138 @@ fun ItemEditorScreen(
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        if (!active) return@rememberLauncherForActivityResult
         if (granted) startRecording() else onShowMessage("需要麦克风权限才能录制语音")
     }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || !active || sharedWritePending || imageImporting || writes.pending != null) return@rememberLauncherForActivityResult
+        imageImporting = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) { mediaHelper.importImageFromUri(uri) }
-            if (res == null) {
-                onShowMessage("无法读取所选图片")
-                return@launch
-            }
-            if (initialItem.type == ItemType.PALETTE) {
-                paletteColors.clear()
-                paletteColors.addAll(res.second)
-                onShowMessage("已从图片提取 ${res.second.size} 个主色")
-            } else {
-                mediaPath = res.first
-                dominantColors = res.second
+            try {
+                val res = withContext(Dispatchers.IO) { mediaHelper.importImageFromUri(uri) }
+                if (!active) return@launch
+                if (res == null) {
+                    onShowMessage("无法读取所选图片")
+                    return@launch
+                }
+                if (initialItem.type == ItemType.PALETTE) {
+                    paletteColors.clear()
+                    paletteColors.addAll(res.second)
+                    onShowMessage("已从图片提取 ${res.second.size} 个主色")
+                } else {
+                    mediaPath = res.first
+                    dominantColors = res.second
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (active) onShowMessage("无法读取所选图片")
+            } finally {
+                imageImporting = false
             }
         }
     }
 
-    fun buildItemAndSave() {
+    fun buildItemAndSave(leaveAfter: Boolean) {
+        if (!active || sharedWritePending || writes.pending != null || imageImporting) return
+        if (isNote && (noteTitle.composition != null || noteBody.composition != null)) {
+            if (leaveAfter) onShowMessage("请先完成输入法选词")
+            return
+        }
         if (isRecording) stopRecording()
+        val written = fieldsNow()
+        if (written == writes.committed) {
+            if (leaveAfter) latestBack()
+            return
+        }
+        if (isNote && writes.committed == null && written.title.isBlank() && written.content.isBlank()) {
+            if (leaveAfter) onShowMessage("先写一点内容再保存")
+            return
+        }
+        if (leaveAfter) focus.clearFocus()
+        writes = writes.begin(written)
         scope.launch {
-            var finalMediaPath = mediaPath
-            var finalColors = dominantColors
-
-            if (initialItem.type == ItemType.SKETCH && sketchStrokes.isNotEmpty()) {
-                val rendered = withContext(Dispatchers.IO) {
-                    mediaHelper.renderAndSaveSketch(sketchStrokes.toList())
+            val saved = try {
+                var finalMediaPath = written.mediaPath
+                var finalColors = written.dominantColors
+                if (initialItem.type == ItemType.SKETCH && written.strokes != baseline.strokes) {
+                    if (written.strokes.isEmpty()) {
+                        finalMediaPath = ""
+                        finalColors = emptyList()
+                    } else {
+                        val rendered = withContext(Dispatchers.IO) {
+                            mediaHelper.renderAndSaveSketch(written.strokes)
+                        }
+                        finalMediaPath = rendered.first
+                        finalColors = rendered.second
+                    }
                 }
-                finalMediaPath = rendered.first
-                finalColors = rendered.second
+                val extra = when (initialItem.type) {
+                    ItemType.NOTE -> seed.extraJson
+                    ItemType.LIST -> IdeaItem.encodeChecklist(written.checklist)
+                    ItemType.IMAGE -> IdeaItem.encodeMedia(finalMediaPath)
+                    ItemType.LINK -> IdeaItem.encodeLink(written.linkUrl, mediaPath = finalMediaPath)
+                    ItemType.PALETTE -> IdeaItem.encodePalette(written.paletteColors)
+                    ItemType.QUOTE -> IdeaItem.encodeQuote(written.quoteAuthor, written.quoteBgHex)
+                    ItemType.VOICE -> IdeaItem.encodeMedia(finalMediaPath, written.audioDurationMs, written.waveform)
+                    ItemType.SKETCH -> IdeaItem.encodeSketch(finalMediaPath, written.strokes)
+                }
+                latestSave(seed.copy(
+                    title = written.title,
+                    content = written.content,
+                    extraJson = extra,
+                    dominantColors = when (initialItem.type) {
+                        ItemType.PALETTE -> written.paletteColors
+                        ItemType.QUOTE -> listOf(written.quoteBgHex)
+                        else -> finalColors
+                    },
+                    pinned = written.pinned,
+                    boardIds = written.boardIds,
+                    updatedAt = System.currentTimeMillis()
+                ))
+            } catch (e: CancellationException) {
+                writes = writes.complete(success = false)
+                throw e
+            } catch (_: Exception) {
+                false
             }
+            writes = writes.complete(saved)
+            // Editing can continue during IO. A receipt only covers the submitted snapshot.
+            if (active && saved && leaveAfter && !isDirty()) latestBack()
+        }
+    }
 
-            val extra = when (initialItem.type) {
-                ItemType.NOTE -> "{}"
-                ItemType.LIST -> IdeaItem.encodeChecklist(checklist.filter { it.text.isNotBlank() })
-                ItemType.IMAGE -> IdeaItem.encodeMedia(finalMediaPath)
-                ItemType.LINK -> IdeaItem.encodeLink(linkUrl, mediaPath = finalMediaPath)
-                ItemType.PALETTE -> IdeaItem.encodePalette(paletteColors.toList())
-                ItemType.QUOTE -> IdeaItem.encodeQuote(quoteAuthor, quoteBgHex)
-                ItemType.VOICE -> IdeaItem.encodeMedia(
-                    mediaPath = finalMediaPath,
-                    durationMs = audioDurationMs,
-                    waveform = waveform.toList()
-                )
-                ItemType.SKETCH -> IdeaItem.encodeSketch(finalMediaPath, sketchStrokes.toList())
-            }
+    fun requestBack() {
+        if (!active) return
+        when (editorExit(sharedWritePending || writes.pending != null || imageImporting, isDirty())) {
+            EditorExitDecision.WAIT -> Unit // Status line remains visible while IO drains.
+            EditorExitDecision.CONFIRM -> showLeaveConfirm = true
+            EditorExitDecision.LEAVE -> latestBack()
+        }
+    }
 
-            val item = initialItem.copy(
-                title = title.trim(),
-                content = content.trim(),
-                extraJson = extra,
-                dominantColors = when (initialItem.type) {
-                    ItemType.PALETTE -> paletteColors.toList()
-                    ItemType.QUOTE -> listOf(quoteBgHex)
-                    else -> finalColors
-                },
-                pinned = pinned,
-                boardIds = selectedBoardIds.toList(),
-                updatedAt = System.currentTimeMillis()
-            )
-            onSave(item)
+    BackHandler(enabled = isActive) { requestBack() }
+    val current = fieldsNow()
+    val committed = writes.committed
+    val original = committed ?: baseline
+    val textChanged = current.title != original.title || current.content != original.content
+    val newNoteHasText = current.title.isNotBlank() || current.content.isNotBlank()
+    val queuedAuto = isNote && canAutoSaveNote(
+        textChanged = textChanged,
+        hasStoredNote = committed != null,
+        hasText = newNoteHasText,
+        isComposing = composing,
+        isBusyOrConfirming = !isActive || busy || showLeaveConfirm || showDeleteConfirm,
+        sameSnapshotFailed = writes.failed == current
+    )
+    LaunchedEffect(initialItem.id, current, queuedAuto) {
+        if (queuedAuto) {
+            delay(NOTE_AUTOSAVE_DELAY_MS)
+            // Recheck the snapshot before starting; the effect never owns an in-flight write.
+            if (current == fieldsNow() && !showLeaveConfirm && !showDeleteConfirm) buildItemAndSave(leaveAfter = false)
         }
     }
 
@@ -354,8 +501,8 @@ fun ItemEditorScreen(
             SoftCircleButton(
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "返回",
-                onClick = onBack,
-                size = 44.dp,
+                onClick = { requestBack() },
+                size = 48.dp,
                 elevation = if (c.isDark) 0.dp else 1.dp
             )
             Spacer(Modifier.width(12.dp))
@@ -365,15 +512,15 @@ fun ItemEditorScreen(
                 color = c.textTertiary,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { pinned = !pinned }) {
+            IconButton(enabled = isActive && !busy, onClick = { pinned = !pinned }) {
                 Icon(
                     imageVector = Icons.Rounded.PushPin,
-                    contentDescription = "置顶",
+                    contentDescription = if (pinned) "取消置顶" else "置顶",
                     tint = if (pinned) c.accent else c.iconMuted
                 )
             }
-            if (isExisting) {
-                IconButton(onClick = { showDeleteConfirm = true }) {
+            if (wasPersisted || committed != null) {
+                IconButton(enabled = isActive && !busy, onClick = { showDeleteConfirm = true }) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
                         contentDescription = "删除",
@@ -383,20 +530,48 @@ fun ItemEditorScreen(
             }
             Spacer(Modifier.width(4.dp))
             Surface(
-                modifier = Modifier.softClickable(
-                    pressedScale = 0.95f,
-                    shape = RoundedCornerShape(999.dp)
-                ) { buildItemAndSave() },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .softClickable(
+                        enabled = isActive && !busy,
+                        pressedScale = 0.98f,
+                        shape = RoundedCornerShape(999.dp),
+                        role = Role.Button
+                    ) { buildItemAndSave(leaveAfter = true) },
                 shape = RoundedCornerShape(999.dp),
-                color = c.ink
+                color = if (busy) c.bgSecondary else c.ink
             ) {
-                Text(
-                    text = "保存",
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
-                    color = c.onInk,
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "完成",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
+                        color = if (busy) c.textSecondary else c.onInk,
+                        modifier = Modifier.padding(horizontal = 18.dp)
+                    )
+                }
             }
+        }
+
+        val failedCurrent = writes.failed == current
+        val editorStatus = when {
+            imageImporting -> "正在导入图片…"
+            sharedWritePending || writes.pending != null -> "正在保存…"
+            composing -> "继续输入，选词完成后保存"
+            failedCurrent -> "保存失败，内容仍在此处。点「完成」重试"
+            queuedAuto -> "待自动保存"
+            isDirty() -> if (isNote) "还有改动，点「完成」保存" else "尚未保存"
+            isNote && committed != null -> "已保存在本机"
+            isNote -> "输入文字后自动保存"
+            else -> ""
+        }
+        if (isNote || editorStatus.isNotEmpty()) {
+            Text(
+                text = editorStatus,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (failedCurrent) c.danger else c.textSecondary,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+            )
         }
 
         Column(
@@ -408,9 +583,22 @@ fun ItemEditorScreen(
         ) {
             when (initialItem.type) {
                 ItemType.NOTE -> {
-                    TitleField(title, { title = it }, "标题")
-                    Spacer(Modifier.height(10.dp))
-                    BodyField(content, { content = it }, "随时记下你的灵感、草稿或想法…", minLines = 10)
+                    NoteTextField(
+                        value = noteTitle,
+                        onChange = { noteTitle = it; publishNoteTextWhenCommitted() },
+                        label = "笔记标题",
+                        placeholder = "标题",
+                        titleField = true,
+                        onNext = { bodyFocus.requestFocus() }
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    NoteTextField(
+                        value = noteBody,
+                        onChange = { noteBody = it; publishNoteTextWhenCommitted() },
+                        label = "笔记正文",
+                        placeholder = "随时记下你的灵感、草稿或想法…",
+                        modifier = Modifier.focusRequester(bodyFocus)
+                    )
                 }
 
                 ItemType.LIST -> {
@@ -560,7 +748,11 @@ fun ItemEditorScreen(
                                         dominantColors = dominantColors,
                                         boardIds = selectedBoardIds.toList()
                                     )
-                                    onExtractPalette(currentSnapshot)
+                                    if (isDirty()) {
+                                        onShowMessage("请先完成并保存图片，再打开图片提取色卡")
+                                    } else if (active && writes.pending == null && !imageImporting) {
+                                        onExtractPalette(currentSnapshot)
+                                    }
                                 },
                                 shape = RoundedCornerShape(999.dp),
                                 color = c.accentSoftBg,
@@ -618,11 +810,15 @@ fun ItemEditorScreen(
                                 pressedScale = 0.96f,
                                 shape = RoundedCornerShape(999.dp)
                             ) {
-                                val formatted = if (linkUrl.startsWith("http")) linkUrl else "https://$linkUrl"
-                                try {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(formatted)))
-                                } catch (_: Exception) {
-                                    onShowMessage("无法打开此链接")
+                                val browserUrl = editorBrowserUrl(linkUrl)
+                                if (browserUrl == null) {
+                                    onShowMessage("请输入包含有效网址的 HTTP 或 HTTPS 链接")
+                                } else {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
+                                    } catch (_: Exception) {
+                                        onShowMessage("无法打开此链接")
+                                    }
                                 }
                             },
                             shape = RoundedCornerShape(999.dp),
@@ -849,7 +1045,40 @@ fun ItemEditorScreen(
         }
     }
 
-    if (showDeleteConfirm) {
+    if (showLeaveConfirm && isActive) {
+        val recording = isRecording
+        AlertDialog(
+            onDismissRequest = { showLeaveConfirm = false },
+            containerColor = c.bgSurface,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("还有改动没保存", color = c.textPrimary) },
+            text = {
+                Text(
+                    if (recording) "还在录音。可以保存并返回，或放弃这次未保存的改动。"
+                    else "返回会丢掉尚未保存的改动，已保存的内容不受影响。",
+                    color = c.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLeaveConfirm = false
+                    buildItemAndSave(leaveAfter = true)
+                }) { Text("保存并返回", color = c.accentText) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { showLeaveConfirm = false }) { Text("继续编辑", color = c.textSecondary) }
+                    TextButton(onClick = {
+                        showLeaveConfirm = false
+                        if (recording) stopRecording()
+                        if (active) latestBack()
+                    }) { Text("放弃改动", color = c.danger) }
+                }
+            }
+        )
+    }
+
+    if (showDeleteConfirm && isActive) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             containerColor = c.bgSurface,
@@ -859,6 +1088,8 @@ fun ItemEditorScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
+                    if (!active || sharedWritePending || writes.pending != null || imageImporting) return@TextButton
+                    if (isRecording) stopRecording()
                     onDelete(initialItem.id)
                 }) { Text("删除", color = c.danger) }
             },
@@ -867,6 +1098,55 @@ fun ItemEditorScreen(
             }
         )
     }
+}
+
+private data class EditorFields(
+    val title: String,
+    val content: String,
+    val pinned: Boolean,
+    val boardIds: List<String>,
+    val checklist: List<ChecklistEntry>,
+    val linkUrl: String,
+    val quoteAuthor: String,
+    val quoteBgHex: String,
+    val paletteColors: List<String>,
+    val mediaPath: String,
+    val dominantColors: List<String>,
+    val audioDurationMs: Long,
+    val waveform: List<Float>,
+    val strokes: List<SketchStroke>
+)
+
+@Composable
+private fun NoteTextField(
+    value: TextFieldValue,
+    onChange: (TextFieldValue) -> Unit,
+    label: String,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    titleField: Boolean = false,
+    onNext: () -> Unit = {}
+) {
+    val c = SoftTheme.colors
+    val typography = if (titleField) MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold)
+    else MaterialTheme.typography.bodyLarge
+    BasicTextField(
+        value = value,
+        onValueChange = onChange,
+        singleLine = titleField && !value.text.contains('\n') && !value.text.contains('\r'),
+        minLines = if (titleField) 1 else 10,
+        textStyle = typography.copy(color = c.textPrimary),
+        cursorBrush = SolidColor(c.accent),
+        keyboardOptions = KeyboardOptions(imeAction = if (titleField) ImeAction.Next else ImeAction.Default),
+        keyboardActions = KeyboardActions(onNext = { onNext() }),
+        modifier = modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { contentDescription = label },
+        decorationBox = { field ->
+            Box {
+                if (value.text.isEmpty()) Text(placeholder, style = typography, color = c.textSecondary)
+                field()
+            }
+        }
+    )
 }
 
 @Composable

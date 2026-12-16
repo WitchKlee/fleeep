@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudOff
@@ -72,6 +75,7 @@ fun SettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
         ) {
@@ -83,7 +87,7 @@ fun SettingsSheet(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "纯本地离线存储 · 共 $itemCount 条灵感 · $boardCount 个看板",
+                text = "本机存储 · $itemCount 条记录 · $boardCount 个看板",
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.textTertiary,
                 modifier = Modifier.padding(horizontal = 4.dp)
@@ -148,7 +152,7 @@ fun SettingsSheet(
                                 shadowElevation = if (selected && !c.isDark) 1.dp else 0.dp
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 8.dp),
                                     horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -176,15 +180,15 @@ fun SettingsSheet(
             SoftGroupedCard {
                 SoftSettingsRow(
                     icon = Icons.Rounded.FileDownload,
-                    title = "导出完整备份（JSON）",
-                    subtitle = "保存全部笔记、色卡、看板与画布排版坐标",
+                    title = "导出资料备份（JSON）",
+                    subtitle = "包含笔记、清单、看板和画布排版，不含图片和录音文件",
                     onClick = onExportBackup
                 )
                 SoftHairlineDivider(modifier = Modifier.padding(start = 52.dp))
                 SoftSettingsRow(
                     icon = Icons.Rounded.FileUpload,
-                    title = "从备份文件恢复",
-                    subtitle = "导入之前导出的 JSON 备份并合并到本地库",
+                    title = "合并 JSON 备份",
+                    subtitle = "保留本机原有记录；附件若不在本机，不能从 JSON 找回",
                     onClick = onImportBackup
                 )
             }
@@ -202,7 +206,7 @@ fun SettingsSheet(
                         Icon(Icons.Rounded.CloudOff, null, tint = c.textSecondary, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "无广告、无需注册，所有数据完全留在你的手机本地。",
+                            text = "无需注册。笔记保存在本机，导出的文件交给你选定的存储位置。",
                             style = MaterialTheme.typography.labelMedium,
                             color = c.textSecondary
                         )

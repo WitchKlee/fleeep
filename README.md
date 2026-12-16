@@ -21,7 +21,7 @@
 ## 本地构建
 
 ```bash
-gradle assembleDebug
+./gradlew :app:assembleDebug
 ```
 
-编译完成后 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+预览 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。它使用独立的 `app.fleeep.android.preview` 包名，不会覆盖日常安装。工具版本、CI 和设备验收限制见 [Android 构建与预览包](docs/android-preview.zh-CN.md)。

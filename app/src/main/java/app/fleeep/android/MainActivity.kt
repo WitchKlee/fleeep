@@ -3,6 +3,7 @@ package app.fleeep.android
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.BadParcelableException
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -67,6 +68,7 @@ import androidx.core.view.WindowCompat
 import app.fleeep.android.model.IdeaItem
 import app.fleeep.android.model.ItemType
 import app.fleeep.android.ui.FleeepViewModel
+import app.fleeep.android.ui.LibraryLoad
 import app.fleeep.android.ui.components.NewItemSheet
 import app.fleeep.android.ui.components.SoftCircleButton
 import app.fleeep.android.ui.components.SoftMotion
@@ -81,13 +83,24 @@ import app.fleeep.android.ui.theme.FleeepTheme
 import app.fleeep.android.ui.theme.SoftStandardEasing
 import app.fleeep.android.ui.theme.SoftTheme
 
-private enum class RootTab { HOME, BOARDS }
+internal enum class RootTab { HOME, BOARDS }
 
-private sealed interface ScreenRoute {
+internal sealed interface ScreenRoute {
     data object Tabs : ScreenRoute
-    data object Search : ScreenRoute
+    class Search : ScreenRoute
     data class BoardDetail(val boardId: String) : ScreenRoute
-    data class Editor(val item: IdeaItem, val isExisting: Boolean, val returnBoardId: String? = null) : ScreenRoute
+    data class Editor(
+        val item: IdeaItem,
+        val isExisting: Boolean,
+        val returnBoardId: String? = null,
+        val returnSearch: Search? = null
+    ) : ScreenRoute {
+        fun returnRoute(): ScreenRoute = when {
+            returnBoardId != null -> BoardDetail(returnBoardId)
+            returnSearch != null -> returnSearch
+            else -> Tabs
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -97,7 +110,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
 
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()
@@ -116,19 +129,25 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val mime = intent.type ?: return
-        when {
-            mime.startsWith("text/") -> {
-                intent.getStringExtra(Intent.EXTRA_TEXT)?.let { viewModel.handleSharedText(it) }
-            }
-            mime.startsWith("image/") -> {
-                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        try {
+            when {
+                mime.startsWith("text/") -> {
+                    intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let(viewModel::handleSharedText)
                 }
-                if (uri != null) viewModel.handleSharedImage(uri)
+                mime.startsWith("image/") -> {
+                    val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                    }
+                    if (uri?.scheme == "content") viewModel.handleSharedImage(uri)
+                }
             }
+        } catch (_: BadParcelableException) {
+            viewModel.showMessage("无法读取分享内容")
+        } catch (_: ClassCastException) {
+            viewModel.showMessage("无法读取分享内容")
         }
     }
 }
@@ -165,15 +184,19 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
     val searchQuery by viewModel.searchQuery.collectAsState()
     val searchType by viewModel.searchTypeFilter.collectAsState()
     val searchColor by viewModel.searchColorHex.collectAsState()
-    val searchResults by viewModel.searchResults.collectAsState()
+    val libraryLoad by viewModel.libraryLoad.collectAsState()
+    val sortOrder by viewModel.sortOrder.collectAsState()
+    val searchReceipt by viewModel.searchReceipt.collectAsState()
+    val editorWriting by viewModel.editorWriting.collectAsState()
+    val searchIsCurrent = searchReceipt?.isCurrent(allItems, searchQuery, searchType, searchColor) == true
+    val searchResults = if (searchIsCurrent) searchReceipt?.matches.orEmpty() else emptyList()
     val snackbarMessage by viewModel.snackbarMessage.collectAsState()
 
-    var activeTab by remember { mutableStateOf(RootTab.HOME) }
-    var route by remember { mutableStateOf<ScreenRoute>(ScreenRoute.Tabs) }
+    var activeTab by viewModel::rootTab
+    var route by viewModel::route
     var showNewSheet by remember { mutableStateOf(false) }
     var newSheetBoardId by remember { mutableStateOf<String?>(null) }
     var showSettings by remember { mutableStateOf(false) }
-    var pendingImageBoardId by remember { mutableStateOf<String?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -186,10 +209,16 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
     val quickImagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            val targetBoard = pendingImageBoardId
+        val targetBoard = viewModel.pendingImageBoardId
+        val origin = viewModel.pendingImageOrigin
+        viewModel.pendingImageBoardId = null
+        viewModel.pendingImageOrigin = null
+        if (uri != null && origin != null && route === origin) {
             viewModel.importImageItem(uri, targetBoard) { created ->
-                route = ScreenRoute.Editor(created, isExisting = true, returnBoardId = targetBoard)
+                if (route === origin) {
+                    route = ScreenRoute.Editor(created, isExisting = true,
+                        returnBoardId = (origin as? ScreenRoute.BoardDetail)?.boardId)
+                }
             }
         }
     }
@@ -206,16 +235,9 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
         if (uri != null) viewModel.importBackup(uri)
     }
 
-    BackHandler(enabled = route != ScreenRoute.Tabs) {
-        route = when (val r = route) {
-            is ScreenRoute.Editor -> {
-                if (r.returnBoardId != null) ScreenRoute.BoardDetail(r.returnBoardId)
-                else ScreenRoute.Tabs
-            }
-            is ScreenRoute.BoardDetail -> ScreenRoute.Tabs
-            ScreenRoute.Search -> ScreenRoute.Tabs
-            ScreenRoute.Tabs -> ScreenRoute.Tabs
-        }
+    // The active editor owns both hardware and toolbar Back, including unsaved edits.
+    BackHandler(enabled = route is ScreenRoute.BoardDetail || route is ScreenRoute.Search) {
+        route = ScreenRoute.Tabs
     }
 
     Scaffold(
@@ -274,15 +296,31 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
                                         memoryItem = memoryItem,
                                         isTwoColumn = isTwoColumn,
                                         playingItemId = playingItemId,
-                                        onOpenSearch = { route = ScreenRoute.Search },
+                                        onOpenSearch = {
+                                            if (route == ScreenRoute.Tabs) route = ScreenRoute.Search()
+                                        },
                                         onToggleLayout = viewModel::toggleLayout,
                                         onCycleSort = viewModel::cycleSortOrder,
                                         onOpenSettings = { showSettings = true },
                                         onShuffleMemory = viewModel::shuffleMemory,
                                         onDismissMemory = viewModel::dismissMemory,
-                                        onOpenItem = { item -> route = ScreenRoute.Editor(item, isExisting = true) },
+                                        onOpenItem = { item ->
+                                            if (route == ScreenRoute.Tabs) route = ScreenRoute.Editor(item, isExisting = true)
+                                        },
                                         onToggleCheck = viewModel::toggleChecklist,
-                                        onToggleAudio = viewModel::toggleAudioPlayback
+                                        onToggleAudio = viewModel::toggleAudioPlayback,
+                                        onNewNote = if (libraryLoad == LibraryLoad.READY) {
+                                            {
+                                                if (route == ScreenRoute.Tabs) {
+                                                    route = ScreenRoute.Editor(IdeaItem(type = ItemType.NOTE), isExisting = false)
+                                                }
+                                            }
+                                        } else null,
+                                        sortLabel = sortOrder.label,
+                                        isLoading = libraryLoad == LibraryLoad.LOADING ||
+                                            (libraryLoad == LibraryLoad.READY && allItems.isNotEmpty() && items.isEmpty()),
+                                        loadFailed = libraryLoad == LibraryLoad.FAILED,
+                                        onRetryLoad = viewModel::loadLibrary
                                     )
                                     RootTab.BOARDS -> BoardsScreen(
                                         boards = boards,
@@ -297,8 +335,12 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
                                 activeTab = activeTab,
                                 onSelectTab = { activeTab = it },
                                 onOpenNew = {
-                                    newSheetBoardId = null
-                                    showNewSheet = true
+                                    if (libraryLoad == LibraryLoad.READY) {
+                                        newSheetBoardId = null
+                                        showNewSheet = true
+                                    } else {
+                                        viewModel.showMessage("本地笔记库尚未就绪")
+                                    }
                                 },
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
@@ -308,7 +350,7 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
                         }
                     }
 
-                    ScreenRoute.Search -> SearchScreen(
+                    is ScreenRoute.Search -> SearchScreen(
                         query = searchQuery,
                         selectedType = searchType,
                         selectedColorHex = searchColor,
@@ -319,21 +361,32 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
                         onSelectColor = viewModel::setSearchColorHex,
                         onReset = viewModel::resetSearch,
                         onSaveAsBoard = { boardName ->
-                            val ids = searchResults.map { it.id }
-                            viewModel.createBoard(boardName, itemIds = ids) { created ->
-                                route = ScreenRoute.BoardDetail(created.id)
+                            if (route === current) {
+                                viewModel.saveSearchAsBoard(searchReceipt, boardName) { created ->
+                                    if (route === current) route = ScreenRoute.BoardDetail(created.id)
+                                }
                             }
                         },
-                        onBack = { route = ScreenRoute.Tabs },
-                        onOpenItem = { item -> route = ScreenRoute.Editor(item, isExisting = true) },
+                        onBack = { if (route === current) route = ScreenRoute.Tabs },
+                        onOpenItem = { item ->
+                            if (route === current) {
+                                route = ScreenRoute.Editor(item, isExisting = true, returnSearch = current)
+                            }
+                        },
                         onToggleCheck = viewModel::toggleChecklist,
-                        onToggleAudio = viewModel::toggleAudioPlayback
+                        onToggleAudio = viewModel::toggleAudioPlayback,
+                        isLoading = libraryLoad == LibraryLoad.LOADING,
+                        resultsAreCurrent = searchIsCurrent,
+                        loadFailed = libraryLoad == LibraryLoad.FAILED,
+                        onRetryLoad = viewModel::loadLibrary
                     )
 
                     is ScreenRoute.BoardDetail -> {
                         val board = boards.firstOrNull { it.id == current.boardId }
                         if (board == null) {
-                            route = ScreenRoute.Tabs
+                            LaunchedEffect(current, libraryLoad) {
+                                if (libraryLoad != LibraryLoad.LOADING && route === current) route = ScreenRoute.Tabs
+                            }
                         } else {
                             BoardDetailScreen(
                                 board = board,
@@ -364,49 +417,47 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
                         }
                     }
 
-                    is ScreenRoute.Editor -> ItemEditorScreen(
-                        initialItem = current.item,
-                        isExisting = current.isExisting,
-                        boards = boards,
-                        mediaHelper = viewModel.repository.media,
-                        playingItemId = playingItemId,
-                        onBack = {
-                            route = if (current.returnBoardId != null) {
-                                ScreenRoute.BoardDetail(current.returnBoardId)
-                            } else {
-                                ScreenRoute.Tabs
-                            }
-                        },
-                        onSave = { saved ->
-                            viewModel.saveItem(saved) {
-                                route = if (current.returnBoardId != null) {
-                                    ScreenRoute.BoardDetail(current.returnBoardId)
-                                } else {
-                                    ScreenRoute.Tabs
+                    is ScreenRoute.Editor -> {
+                        val stored = allItems.firstOrNull { it.id == current.item.id }
+                        val isActive = route === current
+                        ItemEditorScreen(
+                            initialItem = current.item,
+                            isExisting = current.isExisting || stored != null,
+                            boards = boards,
+                            mediaHelper = viewModel.repository.media,
+                            playingItemId = playingItemId,
+                            onBack = {
+                                if (route === current) {
+                                    viewModel.clearNoteDraft(current.item.id)
+                                    route = current.returnRoute()
                                 }
-                            }
-                        },
-                        onDelete = { id ->
-                            viewModel.deleteItem(id)
-                            route = if (current.returnBoardId != null) {
-                                ScreenRoute.BoardDetail(current.returnBoardId)
-                            } else {
-                                ScreenRoute.Tabs
-                            }
-                        },
-                        onExtractPalette = { imageItem ->
-                            viewModel.extractPaletteFromImage(imageItem) { palette ->
-                                route = ScreenRoute.Editor(
-                                    palette,
-                                    isExisting = true,
-                                    returnBoardId = current.returnBoardId
-                                )
-                            }
-                        },
-                        onExportPalette = viewModel::exportPaletteImage,
-                        onToggleAudio = viewModel::toggleAudioPlayback,
-                        onShowMessage = viewModel::showMessage
-                    )
+                            },
+                            onSave = { saved ->
+                                if (route === current && saved.id == current.item.id) viewModel.saveEditorItem(current, saved)
+                                else false
+                            },
+                            onDelete = { id ->
+                                if (route === current && id == current.item.id) viewModel.deleteItem(id) {
+                                    if (route === current) route = current.returnRoute()
+                                }
+                            },
+                            onExtractPalette = { imageItem ->
+                                // Color extraction creates its own card. A late receipt must not replace
+                                // image editing, since the user could have typed more while it worked.
+                                if (route === current) viewModel.extractPaletteFromImage(imageItem) {}
+                            },
+                            onExportPalette = viewModel::exportPaletteImage,
+                            onToggleAudio = viewModel::toggleAudioPlayback,
+                            onShowMessage = viewModel::showMessage,
+                            isActive = isActive,
+                            noteDraft = viewModel.activeNoteDraft(current.item.id),
+                            onNoteDraftChange = { draft ->
+                                if (route === current) viewModel.updateNoteDraft(current.item.id, draft)
+                            },
+                            persistedItem = stored,
+                            persistentWriteInFlight = editorWriting === current
+                        )
+                    }
                 }
             }
         }
@@ -420,7 +471,8 @@ private fun FleeepAppRoot(viewModel: FleeepViewModel) {
             onSelectType = { type, chosenBoardId ->
                 showNewSheet = false
                 if (type == ItemType.IMAGE) {
-                    pendingImageBoardId = chosenBoardId
+                    viewModel.pendingImageBoardId = chosenBoardId
+                    viewModel.pendingImageOrigin = route
                     quickImagePicker.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
